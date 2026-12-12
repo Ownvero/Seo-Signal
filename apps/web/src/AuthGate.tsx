@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Radar } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useAppearance } from './navigation.js';
+import { AudioLines as Radar } from 'lucide-react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -9,7 +10,7 @@ import { VStack } from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Theme } from '@astryxdesign/core/theme';
-import { defaultThemeSlug, themes } from './astryx-themes.js';
+import { themes, defaultThemeSlug } from './astryx-themes';
 import { authApi, setActiveTenant, setUnauthenticatedHandler, type MembershipRecord, type SessionRecord } from './api.js';
 
 const MIN_PASSWORD = 12;
@@ -33,14 +34,19 @@ export interface SessionContextValue {
  * tenant or role: it holds an HttpOnly cookie and the API derives everything from memberships.
  */
 export function AuthGate({ children }: { children: (ctx: SessionContextValue) => ReactNode }) {
+  const { mode } = useAppearance();
   const [state, setState] = useState<GateState>({ kind: 'loading' });
 
+  // The workspace owns tenant selection. A late session response must not replace a deep link.
+  const attempt = useRef(0);
   const refresh = useCallback(async () => {
+    const request = ++attempt.current;
     try {
       const session = await authApi.me();
-      setActiveTenant(session.memberships[0]?.tenantId ?? null);
+      if (attempt.current !== request) return;
       setState({ kind: 'ready', session });
     } catch (err) {
+      if (attempt.current !== request) return;
       const status = (err as { status?: number }).status;
       if (status !== 401) {
         setState({ kind: 'unreachable', message: err instanceof Error ? err.message : 'SIGNAL API unavailable' });
@@ -48,10 +54,12 @@ export function AuthGate({ children }: { children: (ctx: SessionContextValue) =>
       }
       try {
         const s = await authApi.status();
+        if (attempt.current !== request) return;
         setState(
           !s.needsBootstrap ? { kind: 'signin' } : s.setupBlocked ? { kind: 'locked' } : { kind: 'setup', tokenRequired: s.bootstrapTokenRequired },
         );
       } catch (e) {
+        if (attempt.current !== request) return;
         setState({ kind: 'unreachable', message: e instanceof Error ? e.message : 'SIGNAL API unavailable' });
       }
     }
@@ -60,10 +68,11 @@ export function AuthGate({ children }: { children: (ctx: SessionContextValue) =>
   useEffect(() => {
     setUnauthenticatedHandler(() => setState({ kind: 'signin' }));
     void refresh();
-    return () => setUnauthenticatedHandler(null);
+    return () => { attempt.current++; setUnauthenticatedHandler(null); };
   }, [refresh]);
 
   const signOut = useCallback(async () => {
+    attempt.current++;
     await authApi.logout().catch(() => undefined);
     setActiveTenant(null);
     setState({ kind: 'signin' });
@@ -74,15 +83,16 @@ export function AuthGate({ children }: { children: (ctx: SessionContextValue) =>
   }
 
   return (
-    <Theme theme={themes[defaultThemeSlug]} mode="light">
+    <Theme theme={themes[defaultThemeSlug]} mode={mode}>
       <Center role="main" axis="both" padding={6} minHeight="100vh">
         <VStack gap={4} hAlign="center" width="100%" maxWidth={400}>
           <VStack gap={2} hAlign="center">
-            <Icon icon={Radar} size="lg" />
+            <Icon icon={Radar} size="lg" color="accent" />
             <Text type="body" weight="bold" size="lg">
               SIGNAL
             </Text>
           </VStack>
+          <Text size="sm" color="secondary">Search intelligence by Ownvero</Text>
           {state.kind === 'loading' && <Text color="secondary">Checking your session…</Text>}
           {state.kind === 'unreachable' && (
             <Card padding={8} width="100%">
@@ -142,7 +152,7 @@ function SignInCard({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
             Sign in
           </Heading>
           <Text type="body" color="secondary" size="sm">
-            Search intelligence for your workspace
+            Continue to your workspace
           </Text>
         </VStack>
         <VStack gap={2}>

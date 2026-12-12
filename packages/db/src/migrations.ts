@@ -562,6 +562,44 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: '0003_onboarding_profile_prompts_nullable_metrics', sql: ONBOARDING_SQL },
   { id: '0004_product_completion', sql: PRODUCT_COMPLETION_SQL },
   { id: '0005_pdf_reports', sql: PDF_REPORTS_SQL },
+  { id: '0006_investigation_indexes', sql: `
+    CREATE INDEX IF NOT EXISTS keywords_demand_idx ON keywords(tenant_id, project_id, monthly_volume DESC NULLS LAST, id);
+    CREATE INDEX IF NOT EXISTS page_audits_recent_idx ON page_audits(tenant_id, project_id, fetched_at DESC, id);
+    CREATE INDEX IF NOT EXISTS portfolio_answers_idx ON visibility_observations(tenant_id, project_id, data_origin, observed_at DESC);
+    CREATE INDEX IF NOT EXISTS portfolio_revenue_idx ON revenue_events(tenant_id, project_id, data_origin, occurred_at DESC);
+  ` },
+  { id: '0007_rank_history_lookup', sql: `
+    CREATE INDEX IF NOT EXISTS rank_snapshots_term_idx
+      ON rank_snapshots(tenant_id, project_id, market, lower(term), observed_at DESC);
+  ` },
+  { id: '0008_search_performance', sql: `
+    CREATE TABLE search_performance (
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      source TEXT NOT NULL CHECK (source = 'gsc_csv'),
+      day DATE NOT NULL,
+      pair_key TEXT NOT NULL,
+      query TEXT NOT NULL,
+      page TEXT NOT NULL,
+      clicks INTEGER NOT NULL CHECK (clicks >= 0 AND clicks <= impressions),
+      impressions INTEGER NOT NULL CHECK (impressions > 0),
+      position DOUBLE PRECISION NOT NULL CHECK (position BETWEEN 1 AND 100000),
+      imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (tenant_id, project_id, source, day, pair_key)
+    );
+  ` },
+  { id: '0009_page_evidence_indexes', sql: `
+    -- One fixed encoding for these exact-URL identifiers. Avoid indexing arbitrary-length URL text.
+    CREATE FUNCTION signal_page_key(text) RETURNS text
+      LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $key$
+        SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to($1, 'UTF8')), 'hex')
+      $key$;
+    CREATE INDEX page_lookup_audit ON page_audits(tenant_id, project_id, signal_page_key(url));
+    CREATE INDEX page_lookup_keyword ON keywords(tenant_id, project_id, signal_page_key(target_url));
+    CREATE INDEX page_lookup_link ON backlinks(tenant_id, project_id, signal_page_key(target_url));
+    CREATE INDEX page_lookup_event ON revenue_events(tenant_id, project_id, signal_page_key(landing_url));
+    CREATE INDEX page_lookup_import ON search_performance(tenant_id, project_id, signal_page_key(page));
+  ` },
 ];
 
 export const MIGRATION_LOCK_KEY = 7_420_118_003;

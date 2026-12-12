@@ -37,6 +37,7 @@ import {
 } from '@signal/intelligence';
 import {
   buildWhiteLabelHtmlReport,
+  executiveSummary,
   EXECUTABLE_WORKFORCE,
   generateEvidenceLedBrief,
   type SpecialistAgentId,
@@ -58,13 +59,18 @@ export async function synthesizeAndPersistOpportunities(
     .where(and(eq(projects.id, projectId), eq(projects.tenantId, tenantId)));
   if (!project) return [];
 
-  const [auditRows, crawlRows, kwRows, obsRows, existingOpps] = await Promise.all([
+  const queries = [
     db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, tenantId), eq(pageAudits.projectId, projectId))).orderBy(desc(pageAudits.fetchedAt)).limit(30),
     db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1),
     db.select().from(keywords).where(and(eq(keywords.tenantId, tenantId), eq(keywords.projectId, projectId))),
     db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, tenantId), eq(visibilityObservations.projectId, projectId))).orderBy(desc(visibilityObservations.observedAt)).limit(60),
     db.select({ title: opportunities.title, status: opportunities.status }).from(opportunities).where(and(eq(opportunities.tenantId, tenantId), eq(opportunities.projectId, projectId))),
-  ]);
+  ] as const;
+  // Drizzle builds these queries lazily. A transaction has one pg client and
+  // must submit them serially. The pooled path can still use parallel reads.
+  const [auditRows, crawlRows, kwRows, obsRows, existingOpps] = 'rollback' in db
+    ? [await queries[0], await queries[1], await queries[2], await queries[3], await queries[4]] as const
+    : await Promise.all(queries);
 
   const existingTitles = new Set(existingOpps.map((o) => o.title.trim().toLowerCase()));
 
@@ -658,23 +664,14 @@ export async function executeWorkforceOrchestration(params: {
         db.select().from(tenants).where(eq(tenants.id, ctx.tenantId)),
         db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, ctx.tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1),
       ]);
-      const revTotal = revRows.reduce((s, r) => s + r.valueCents, 0);
-      const citedCount = obsRows.filter((o) => o.cited).length;
       const reportHtml = buildWhiteLabelHtmlReport({
         brand: tenantRows[0]?.whiteLabelBrand ?? null,
         projectName: project.name,
         primaryDomain: project.primaryDomain,
         market: project.market,
-        kpis: {
-          citationRatePct: obsRows.length ? Math.round((citedCount / obsRows.length) * 100) : 0,
-          citationSampleSize: obsRows.length,
-          avgReadinessScore: auditRows.length ? Math.round(auditRows.reduce((s, a) => s + a.readinessScore, 0) / auditRows.length) : 0,
-          auditedPages: auditRows.length,
-          openOpportunities: oppRows.filter((o) => o.status === 'open').length,
-          attributedRevenueCents: revTotal,
-          monthlySpendCents: project.monthlySpendCents,
-        },
-        topOpportunities: oppRows.slice(0, 8),
+        ...executiveSummary(project, obsRows, auditRows, revRows, oppRows),
+        crawlOrigin: latestCrawls[0]?.dataOrigin,
+        topOpportunities: oppRows.filter(o => o.status === 'open').slice(0, 8),
         groupedIssues: ((latestCrawls[0]?.groupedIssues as Array<{ code: string; severity: string; affectedCount: number; recommendation: string }>) ?? []).slice(0, 12),
       });
       const repId = `rep_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
@@ -695,7 +692,7 @@ export async function executeWorkforceOrchestration(params: {
         tool: activeSpecialist === 'market_researcher' ? 'persist_market_report' : 'persist_performance_report',
         permissionChecked: 'workspace:read',
         status: 'ok',
-        output: `Persisted report ${repId} (${blRows.length} backlinks, ${expRows.length} experiments, £${Math.round(revTotal / 100)} attributed revenue vs £${(project.monthlySpendCents / 100).toFixed(2)} compute spend).`,
+        output: `Persisted report ${repId} (${blRows.length} backlinks, ${expRows.length} experiments, ${project.dataOrigin} metrics).`,
         artifactId: repId,
       });
       evidence.push({ type: 'report_artifact', detail: `Report ${repId} persisted and ready to download.` });

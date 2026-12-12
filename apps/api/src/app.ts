@@ -4,7 +4,7 @@ import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import {
-  and,
+  and, sql,
   approvals,
   auditLogs,
   automationTasks,
@@ -49,8 +49,13 @@ import {
   resolveProviderKeys,
   runClaimedJob,
 } from './job-runtime.js';
-import { measureExperimentOutcome } from './outcomes.js';
+import { readPortfolio } from './portfolio.js';
+import type { EvidenceSource, WindowKey } from '@signal/contracts';
+import { MEASUREMENT_WINDOW_MS, measureExperimentOutcome } from './outcomes.js';
 import { httpError, registerAuth, requirePermission } from './auth.js';
+import { registerSearchPerformance } from './search-performance.js';
+import { registerWebsiteInvestigation } from './website-investigation.js';
+import { registerPageIntelligence } from './page-intelligence.js';
 import { registerCompletionRoutes } from './completion-routes.js';
 import { synthesizeAndPersistOpportunities } from './workforce-runtime.js';
 import {
@@ -449,6 +454,16 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     });
   });
 
+  app.get('/api/portfolio', async (req, reply) => {
+    requirePermission(req, 'workspace:read');
+    const { range = '30d', source } = req.query as { range?: WindowKey; source?: EvidenceSource };
+    if (!['7d', '30d', '90d', 'all'].includes(range) ||
+      (source !== undefined && !['live_observed', 'demo_seed', 'imported'].includes(source))) {
+      return reply.code(400).send({ error: 'Unsupported date range or evidence source' });
+    }
+    return readPortfolio(db, req.tenantCtx.tenantId, range, source);
+  });
+
   // 2. Command Centre unified overview
   app.get('/api/projects/:projectId/overview', async (req, reply) => {
     requirePermission(req, 'workspace:read');
@@ -456,6 +471,9 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
+    const compact = (req.query as { view?: string }).view === 'workspace';
+    const keywordScope = and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId));
+    const auditScope = and(eq(pageAudits.tenantId, req.tenantCtx.tenantId), eq(pageAudits.projectId, projectId));
     const [
       kwRows,
       obsRows,
@@ -470,19 +488,19 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       promptRows,
       connectorRows,
       taskRows,
-      backlinkRows,
+      backlinkRows, keywordTotals, auditTotals,
     ] = await Promise.all([
-      db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))),
+      compact
+        ? db.select().from(keywords).where(keywordScope).orderBy(sql`${keywords.monthlyVolume} DESC NULLS LAST`, keywords.id).limit(200)
+        : db.select().from(keywords).where(keywordScope),
       db
         .select()
         .from(visibilityObservations)
         .where(and(eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId)))
         .orderBy(desc(visibilityObservations.observedAt)),
-      db
-        .select()
-        .from(pageAudits)
-        .where(and(eq(pageAudits.tenantId, req.tenantCtx.tenantId), eq(pageAudits.projectId, projectId)))
-        .orderBy(desc(pageAudits.fetchedAt)),
+      compact
+        ? db.select().from(pageAudits).where(auditScope).orderBy(desc(pageAudits.fetchedAt), pageAudits.id).limit(100)
+        : db.select().from(pageAudits).where(auditScope).orderBy(desc(pageAudits.fetchedAt)),
       db
         .select()
         .from(opportunities)
@@ -492,7 +510,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       db.select().from(approvals).where(and(eq(approvals.tenantId, req.tenantCtx.tenantId), eq(approvals.projectId, projectId))),
       db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, req.tenantCtx.tenantId), eq(revenueEvents.projectId, projectId))),
       db.select().from(strategyMemory).where(eq(strategyMemory.tenantId, req.tenantCtx.tenantId)),
-      db.select().from(jobs).where(and(eq(jobs.tenantId, req.tenantCtx.tenantId), eq(jobs.projectId, projectId))),
+      db.select().from(jobs).where(and(eq(jobs.tenantId, req.tenantCtx.tenantId), eq(jobs.projectId, projectId))).orderBy(desc(jobs.createdAt)),
       db
         .select()
         .from(crawlRuns)
@@ -523,9 +541,11 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         .orderBy(desc(automationTasks.createdAt))
         .limit(25),
       db
-        .select({ id: backlinks.id })
+        .select({ count: sql<number>`count(*)::int` })
         .from(backlinks)
         .where(and(eq(backlinks.tenantId, req.tenantCtx.tenantId), eq(backlinks.projectId, projectId))),
+      compact ? db.select({ count: sql<number>`count(*)::int` }).from(keywords).where(keywordScope) : [],
+      compact ? db.select({ count: sql<number>`count(*)::int`, score: sql<number>`avg(readiness_score)` }).from(pageAudits).where(auditScope) : [],
     ]);
 
     const visibilitySummary = summarizeVisibilityObservations(
@@ -568,14 +588,16 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         citationRatePct: Math.round(visibilitySummary.citationRate.rate * 1000) / 10,
         mentionCI: visibilitySummary.mentionRate,
         citationCI: visibilitySummary.citationRate,
-        avgReadinessScore: avgReadiness,
+        avgReadinessScore: Math.round(auditTotals[0]?.score ?? avgReadiness),
+        keywordCount: keywordTotals[0]?.count ?? kwRows.length,
+        auditCount: auditTotals[0]?.count ?? auditRows.length,
         openOpportunities: oppRows.filter((o) => o.status === 'open').length,
         pendingApprovals: apprRows.filter((a) => a.status === 'pending_approval').length,
         activeExperiments: expRows.length,
         attributedRevenueCents: totalRevenueCents,
         monthlySpendCents: project.monthlySpendCents,
         monthlyBudgetCents: project.monthlyBudgetCents,
-        backlinksCount: backlinkRows.length,
+        backlinksCount: backlinkRows[0]?.count ?? 0,
         trackedPromptsCount: promptRows.length,
       },
       visibilitySummary,
@@ -592,7 +614,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       automationTasks: taskRows,
       revenueEvents: revRows,
       strategies: stratRows,
-      jobs: jobRows,
+      jobs: jobRows.map(publicJob),
       knowledgeGraph,
       workforce: EXECUTABLE_WORKFORCE,
       engines: Object.values(ENGINE_CAPABILITIES),
@@ -710,11 +732,12 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       replayText?: string;
       idempotencyKey?: string;
     };
-    if (!body?.query || !body?.engine) {
+    if (typeof body?.query !== 'string' || !body.query.trim() || typeof body?.engine !== 'string'
+      || (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== 'string' || !body.idempotencyKey.trim()))) {
       return reply.code(400).send({ error: 'query and engine are required' });
     }
 
-    if (!ENGINE_CAPABILITIES[body.engine]) return reply.code(400).send({ error: `Unknown engine ${body.engine}` });
+    if (!Object.hasOwn(ENGINE_CAPABILITIES, body.engine)) return reply.code(400).send({ error: `Unknown engine ${body.engine}` });
     const probeBase = {
       projectId,
       query: body.query,
@@ -758,22 +781,68 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
     // A duplicate request never pays or executes twice: return the existing job / observation.
     if (enq.deduplicated) {
+      if (enq.job.projectId !== projectId || enq.job.type !== 'ai_visibility_probe' ||
+        enq.job.payload.engine !== body.engine || String(enq.job.payload.query).trim().toLowerCase() !== body.query.trim().toLowerCase()) {
+        return reply.code(409).send({ error: 'Idempotency key already used for a different request.' });
+      }
       const observationId = (enq.job.result as { observationId?: string } | null)?.observationId;
       const [existing] = observationId
-        ? await db.select().from(visibilityObservations).where(and(eq(visibilityObservations.id, observationId), eq(visibilityObservations.tenantId, req.tenantCtx.tenantId)))
+        ? await db.select().from(visibilityObservations).where(and(eq(visibilityObservations.id, observationId), eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId)))
         : [];
-      return reply.code(existing ? 200 : 202).send({ observation: existing ?? null, job: enq.job, deduplicated: true });
+      return reply.code(existing ? 200 : 202).send({ observation: existing ?? null, job: publicJob(enq.job), deduplicated: true });
     }
 
     const claimed = await queue.claimById(enq.job.id, inlineWorkerId);
-    if (!claimed) return reply.code(202).send({ observation: null, job: enq.job, deduplicated: false });
+    if (!claimed) return reply.code(202).send({ observation: null, job: publicJob(enq.job), deduplicated: false });
     const done = await runClaimedJob(db, queue, masterKey, claimed, inlineWorkerId);
     if (done?.status !== 'completed') {
       return reply.code(502).send({ error: done?.errorMessage ?? 'Probe failed', job: done });
     }
     const observationId = (done.result as { observationId: string }).observationId;
-    const [saved] = await db.select().from(visibilityObservations).where(eq(visibilityObservations.id, observationId));
+    const [saved] = await db.select().from(visibilityObservations).where(and(eq(visibilityObservations.id, observationId), eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId)));
     return reply.code(201).send({ observation: saved, job: done, deduplicated: false });
+  });
+
+  function crawlRequest(body: Record<string, unknown>) {
+    const { maxPages = 12, requestDelayMs = 250 } = body;
+    if (typeof maxPages !== 'number' || !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 25) {
+      throw httpError(400, 'Page limit must be a whole number from 1 to 25.');
+    }
+    if (typeof requestDelayMs !== 'number' || !Number.isInteger(requestDelayMs) || requestDelayMs < 100 || requestDelayMs > 2000) {
+      throw httpError(400, 'Request spacing must be 100 to 2,000 milliseconds.');
+    }
+    try {
+      const seed = new URL(assertSafeOutboundUrl(String(body.seedUrl ?? '')));
+      seed.hash = '';
+      if (seed.href.length > 2048) throw new Error('The seed URL exceeds 2048 characters.');
+      return { seedUrl: seed.href, maxPages, requestDelayMs };
+    } catch (err) {
+      throw httpError(400, err instanceof Error ? err.message : 'Invalid crawl URL.');
+    }
+  }
+
+  function publicJob(job: typeof jobs.$inferSelect) {
+    if (!job.result?.crawlCheckpoint) return job;
+    const { crawlCheckpoint, ...result } = job.result;
+    return { ...job, result };
+  }
+
+  app.post('/api/projects/:projectId/crawls/queue', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { projectId } = req.params as { projectId: string };
+    const { tenantId } = req.tenantCtx;
+    const project = await getScopedProject(tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const payload = crawlRequest({ ...body, seedUrl: body.seedUrl ?? `https://${project.primaryDomain}/` });
+    const key = body.idempotencyKey ?? new Date().toISOString().slice(0, 16);
+    if (typeof key !== 'string' || !key.trim() || key.length > 128) throw httpError(400, 'Invalid idempotency key.');
+    const digest = crypto.createHash('sha256').update(JSON.stringify([projectId, payload, key])).digest('hex');
+    const { job, deduplicated } = await queue.enqueue({
+      tenantId, projectId, type: 'site_crawl', payload, idempotencyKey: `site-crawl:${digest}`,
+    });
+    if (!deduplicated) await recordAudit(req.tenantCtx, 'crawl.queued', 'job', job.id, { projectId, maxPages: payload.maxPages });
+    return reply.code(deduplicated ? 200 : 202).send({ job: publicJob(job), deduplicated });
   });
 
   // Jobs: visibility into background work, with cancellation.
@@ -781,7 +850,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     requirePermission(req, 'workspace:read');
     const { projectId } = req.params as { projectId: string };
     if (!(await getScopedProject(req.tenantCtx.tenantId, projectId))) return reply.code(404).send({ error: 'Project not found' });
-    return { jobs: await queue.listByProject(req.tenantCtx.tenantId, projectId) };
+    const { type } = req.query as { type?: string };
+    return { jobs: (await queue.listByProject(req.tenantCtx.tenantId, projectId, 100, type === 'site_crawl' ? type : undefined)).map(publicJob) };
   });
 
   app.post('/api/jobs/:jobId/cancel', async (req, reply) => {
@@ -790,11 +860,26 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     const job = await queue.cancel(req.tenantCtx.tenantId, jobId);
     if (!job) return reply.code(404).send({ error: 'Job not found' });
     await recordAudit(req.tenantCtx, 'job.cancelled', 'job', jobId);
-    return { job };
+    return { job: publicJob(job) };
   });
 
   // Schedules: durable recurring audits and monitoring.
   const SCHEDULE_TYPES: Record<string, (payload: Record<string, unknown>) => { payload: Record<string, unknown>; cost: number }> = {
+    site_crawl: (p) => ({ payload: crawlRequest(p), cost: 0 }),
+    report_generate: (p) => {
+      if ((p.format !== undefined && p.format !== 'html') || (p.dataset !== undefined && p.dataset !== 'executive')) {
+        throw httpError(400, 'Scheduled reports currently support executive HTML only.');
+      }
+      return { payload: { format: 'html', dataset: 'executive' }, cost: 0 };
+    },
+    rank_check: (p) => {
+      const term = typeof p.term === 'string' ? p.term.trim() : '';
+      const engine = p.engine ?? 'google';
+      if (!term || term.length > 300 || (engine !== 'google' && engine !== 'bing')) {
+        throw httpError(400, 'Provide a keyword up to 300 characters and a supported engine.');
+      }
+      return { payload: { term, engine }, cost: 15 };
+    },
     site_audit: (p) => {
       const url = assertSafeOutboundUrl(String(p.url ?? ''));
       return { payload: { url }, cost: 0 };
@@ -802,7 +887,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     ai_visibility_probe: (p) => {
       const engine = String(p.engine ?? '') as EngineId;
       const query = String(p.query ?? '').trim();
-      if (!ENGINE_CAPABILITIES[engine] || !query) throw httpError(400, 'query and a supported engine are required');
+      if (!Object.hasOwn(ENGINE_CAPABILITIES, engine) || !query || query.length > 1000) throw httpError(400, 'query and a supported engine are required');
       return { payload: { query, engine }, cost: estimateProbeCostCents(engine) };
     },
   };
@@ -818,8 +903,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     if (!(await getScopedProject(req.tenantCtx.tenantId, projectId))) return reply.code(404).send({ error: 'Project not found' });
-    const body = (req.body ?? {}) as { type?: string; payload?: Record<string, unknown>; intervalMinutes?: number };
-    const build = SCHEDULE_TYPES[String(body.type)];
+    const body = (req.body ?? {}) as { type?: string; payload?: Record<string, unknown>; intervalMinutes?: number; preview?: boolean };
+    const build = Object.hasOwn(SCHEDULE_TYPES, String(body.type)) ? SCHEDULE_TYPES[String(body.type)] : undefined;
     if (!build) return reply.code(400).send({ error: `type must be one of ${Object.keys(SCHEDULE_TYPES).join(', ')}` });
     let spec;
     try {
@@ -828,7 +913,14 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid payload' });
     }
     const intervalMinutes = Number(body.intervalMinutes ?? 1440);
-    if (!Number.isInteger(intervalMinutes) || intervalMinutes < 15) return reply.code(400).send({ error: 'intervalMinutes must be an integer >= 15' });
+    if (!Number.isInteger(intervalMinutes) || intervalMinutes < 15 || intervalMinutes > 2147483647) return reply.code(400).send({ error: 'Interval must be between 15 and 2147483647 minutes.' });
+    if (body.preview !== undefined && typeof body.preview !== 'boolean') return reply.code(400).send({ error: 'preview must be a boolean' });
+    if (spec.cost > 0) {
+      const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
+      const available = body.type === 'rank_check' ? !!keys.dataforseo : probeAvailability(spec.payload.engine as EngineId, keys).available;
+      if (!available) return reply.code(409).send({ error: 'Configure this provider in Settings before scheduling.', code: 'PROVIDER_UNAVAILABLE' });
+    }
+    if (body.preview) return { estimatedCostCents: spec.cost, intervalMinutes, type: body.type };
     const schedule = await queue.createSchedule({
       tenantId: req.tenantCtx.tenantId,
       projectId,
@@ -1092,7 +1184,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         bodyMarkdown: body.bodyMarkdown,
         briefJson: brief as unknown as Record<string, unknown>,
         factualGateReport: factualGate as unknown as Record<string, unknown>,
-        status: factualGate.passed ? 'pending_approval' : 'draft',
+        status: 'draft',
       })
       .returning();
 
@@ -1104,96 +1196,95 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     requirePermission(req, 'content:approve');
     const { approvalId } = req.params as { approvalId: string };
     const body = req.body as { decision?: 'approved' | 'rejected' | 'rolled_back'; notes?: string };
-    if (!body?.decision) return reply.code(400).send({ error: 'decision is required' });
+    if (!body?.decision || !['approved', 'rejected', 'rolled_back'].includes(body.decision) ||
+      (body.notes !== undefined && typeof body.notes !== 'string')) {
+      return reply.code(400).send({ error: 'A supported decision and optional text note are required' });
+    }
+    const decision = body.decision;
+    const result = await db.transaction(async tx => {
 
-    const [existing] = await db
-      .select()
-      .from(approvals)
-      .where(and(eq(approvals.id, approvalId), eq(approvals.tenantId, req.tenantCtx.tenantId)));
-    if (!existing) return reply.code(404).send({ error: 'Approval not found' });
-
-    // Approval is bound to the exact version that was reviewed. Without a configured publishing
-    // connector nothing is executed, and the response says so rather than claiming publication.
-    let publishResult: { published: false; executionStatus: 'awaiting_connector'; message: string } | null = null;
-    let launchedExperimentId: string | null = null;
-    if (body.decision === 'approved' && existing.entityType === 'content_publish') {
-      const [doc] = await db
+      const [existing] = await tx
         .select()
-        .from(contentDocuments)
-        .where(and(eq(contentDocuments.id, existing.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
-      if (doc) {
-        if (existing.contentVersion != null && doc.version !== existing.contentVersion) {
-          return reply.code(409).send({
-            code: 'STALE_APPROVAL',
-            error: `Approval is bound to version v${existing.contentVersion}, but document is now at v${doc.version}. Submit a new approval for the latest revision.`,
-          });
-        }
-        await db
-          .update(contentDocuments)
-          .set({ status: 'approved', updatedAt: new Date() })
-          .where(eq(contentDocuments.id, doc.id));
-        publishResult = {
-          published: false,
-          executionStatus: 'awaiting_connector',
-          message: `Approved version ${doc.version}. Connect WordPress, GitHub or a signed webhook in Integrations to publish it.`,
-        };
+        .from(approvals)
+        .where(and(eq(approvals.id, approvalId), eq(approvals.tenantId, req.tenantCtx.tenantId))).for('update');
+      if (!existing) return { code: 404, body: { error: 'Approval not found' } };
+      if (existing.status !== (decision === 'rolled_back' ? 'approved' : 'pending_approval')) {
+        return { code: 409, body: { error: 'This decision is no longer available. Refresh the approval queue.' } };
       }
-    }
 
-    if (body.decision === 'approved' && existing.entityType === 'experiment_launch') {
-      const afterSnap = (existing.afterSnapshot ?? {}) as { query?: string; engine?: string; strategyKey?: string; targetUrl?: string };
-      const [proj] = await db.select().from(projects).where(eq(projects.id, existing.projectId));
-      launchedExperimentId = `exp_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-      await db.insert(experiments).values({
-        id: launchedExperimentId,
-        tenantId: req.tenantCtx.tenantId,
-        projectId: existing.projectId,
-        name: existing.title,
-        strategyKey: afterSnap.strategyKey ?? 'answer_first_pricing_table',
-        hypothesis: existing.title,
-        targetEngine: afterSnap.engine ?? 'chatgpt',
-        targetUrl: afterSnap.targetUrl ?? (proj ? `https://${proj.primaryDomain}/` : 'https://example.invalid/'),
-        treatmentQueries: afterSnap.query ? [afterSnap.query] : [],
-        controlQueries: [],
-        status: 'running',
-        dataOrigin: 'live_observed',
-      });
-    }
-
-    if (body.decision === 'rolled_back' && existing.entityType === 'content_publish') {
-      const [doc] = await db
-        .select()
-        .from(contentDocuments)
-        .where(and(eq(contentDocuments.id, existing.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
-      if (doc && doc.previousBodyMarkdown) {
-        await db
-          .update(contentDocuments)
-          .set({
-            bodyMarkdown: doc.previousBodyMarkdown,
-            status: 'rolled_back',
-            version: doc.version + 1,
+      // Approval is bound to the exact version that was reviewed. Without a configured publishing
+      // connector nothing is executed, and the response says so rather than claiming publication.
+      let publishResult: { published: false; executionStatus: 'awaiting_connector'; message: string } | null = null;
+      let launchedExperimentId: string | null = null;
+      if (existing.entityType === 'content_publish') {
+        const [doc] = await tx
+          .select()
+          .from(contentDocuments)
+          .where(and(eq(contentDocuments.id, existing.entityId), eq(contentDocuments.projectId, existing.projectId),
+            eq(contentDocuments.tenantId, req.tenantCtx.tenantId))).for('update');
+        const expectedVersion = existing.contentVersion ?? existing.afterSnapshot?.version;
+        if (!doc || doc.version !== expectedVersion) {
+          if (decision !== 'rejected') return { code: 409, body: {
+            code: 'STALE_APPROVAL', error: 'The document version no longer matches this approval. Review the latest revision.',
+          } };
+        } else {
+          if (decision === 'rolled_back' && !doc.previousBodyMarkdown) {
+            return { code: 409, body: { error: 'No previous local version is available.' } };
+          }
+          await tx.update(contentDocuments).set({
+            status: decision === 'rejected' ? 'draft' : decision,
             updatedAt: new Date(),
-          })
-          .where(eq(contentDocuments.id, doc.id));
+            ...(decision === 'rolled_back' ? {
+              bodyMarkdown: doc.previousBodyMarkdown!, previousBodyMarkdown: doc.bodyMarkdown,
+              version: doc.version + 1, factualGateReport: { passed: false, issues: ['Revalidate the restored document before publishing.'] },
+            } : {}),
+          }).where(eq(contentDocuments.id, doc.id));
+          if (decision === 'approved') publishResult = {
+            published: false, executionStatus: 'awaiting_connector',
+            message: 'Approved this version. Publishing requires a separate action.',
+          };
+        }
       }
-    }
 
-    const [updated] = await db
-      .update(approvals)
-      .set({
-        status: body.decision,
-        decidedBy: req.tenantCtx.userId,
-        decisionNotes: body.notes ?? '',
-        decidedAt: new Date(),
-      })
-      .where(eq(approvals.id, approvalId))
-      .returning();
+      if (decision === 'approved' && existing.entityType === 'experiment_launch') {
+        const afterSnap = (existing.afterSnapshot ?? {}) as { query?: string; engine?: string; strategyKey?: string; targetUrl?: string };
+        const [proj] = await tx.select().from(projects).where(eq(projects.id, existing.projectId));
+        launchedExperimentId = `exp_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+        await tx.insert(experiments).values({
+          id: launchedExperimentId,
+          tenantId: req.tenantCtx.tenantId,
+          projectId: existing.projectId,
+          name: existing.title,
+          strategyKey: afterSnap.strategyKey ?? 'answer_first_pricing_table',
+          hypothesis: existing.title,
+          targetEngine: afterSnap.engine ?? 'chatgpt',
+          targetUrl: afterSnap.targetUrl ?? (proj ? `https://${proj.primaryDomain}/` : 'https://example.invalid/'),
+          treatmentQueries: afterSnap.query ? [afterSnap.query] : [],
+          controlQueries: [],
+          status: 'running',
+          dataOrigin: 'live_observed',
+        });
+      }
 
-    await recordAudit(req.tenantCtx, `approval.${body.decision}`, 'approval', approvalId, {
-      notes: body.notes,
-      ...(launchedExperimentId ? { launchedExperimentId } : {}),
+      const [updated] = await tx
+        .update(approvals)
+        .set({
+          status: decision,
+          decidedBy: req.tenantCtx.userId,
+          decisionNotes: body.notes ?? '',
+          decidedAt: new Date(),
+        })
+        .where(and(eq(approvals.id, approvalId), eq(approvals.tenantId, req.tenantCtx.tenantId)))
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID(), tenantId: req.tenantCtx.tenantId, actorId: req.tenantCtx.userId,
+        action: 'approval.' + decision, resourceType: 'approval', resourceId: approvalId,
+        metadata: { notes: body.notes, ...(launchedExperimentId ? { launchedExperimentId } : {}) },
+      });
+      return { code: 200, body: { approval: updated, publishResult, launchedExperimentId } };
     });
-    return { approval: updated, publishResult, launchedExperimentId };
+    return reply.code(result.code).send(result.body);
   });
 
   // Create controlled experiment (with treatment & holdout control queries)
@@ -1241,9 +1332,19 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     const [exp] = await db.select().from(experiments).where(and(eq(experiments.id, experimentId), eq(experiments.tenantId, tenantId)));
     if (!exp) return null;
     const queries = [...exp.treatmentQueries, ...exp.controlQueries];
+    // Fail closed on an oversized cohort rather than making a decision on a truncated sample.
+    if (queries.length > 12_000) throw httpError(422, 'This experiment exceeds the 12,000-query measurement limit.');
+    const asOf = new Date();
+    const start = new Date(exp.createdAt.getTime() - MEASUREMENT_WINDOW_MS);
+    const end = new Date(exp.createdAt.getTime() + MEASUREMENT_WINDOW_MS);
     const rows = queries.length
       ? await db
-          .select({ query: visibilityObservations.query, cited: visibilityObservations.cited, observedAt: visibilityObservations.observedAt, costCents: visibilityObservations.costCents })
+          .select({
+            query: visibilityObservations.query, cited: visibilityObservations.cited,
+            observedAt: visibilityObservations.observedAt, costCents: visibilityObservations.costCents,
+            providerVersion: visibilityObservations.providerVersion, market: visibilityObservations.market,
+            language: visibilityObservations.language, collectionMethod: visibilityObservations.collectionMethod,
+          })
           .from(visibilityObservations)
           .where(
             and(
@@ -1252,11 +1353,15 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
               eq(visibilityObservations.dataOrigin, 'live_observed'),
               eq(visibilityObservations.engine, exp.targetEngine),
               inArray(visibilityObservations.query, queries),
+              sql`${visibilityObservations.observedAt} >= ${start.toISOString()}::timestamptz`,
+              sql`${visibilityObservations.observedAt} < ${end.toISOString()}::timestamptz`,
             ),
           )
+          .limit(100_001)
       : [];
+    if (rows.length > 100_000) throw httpError(422, 'This experiment exceeds the 100,000-observation measurement limit.');
     const measurement = measureExperimentOutcome({
-      interventionAt: exp.createdAt,
+      interventionAt: exp.createdAt, asOf, holdoutQueries: exp.holdoutQueries,
       treatmentQueries: exp.treatmentQueries,
       controlQueries: exp.controlQueries,
       observations: rows.map((r) => ({ ...r, observedAt: new Date(r.observedAt) })),
@@ -1270,11 +1375,13 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     const measured = await measureExperimentById(req.tenantCtx.tenantId, experimentId);
     if (!measured) return reply.code(404).send({ error: 'Experiment not found' });
     const { exp, measurement } = measured;
-    if (measurement.status !== 'insufficient_sample' && exp.status !== 'learned') {
+    if (measurement.controlled && exp.dataOrigin === 'live_observed') {
       await db
         .update(experiments)
-        .set({ status: 'measured', baselineMetric: measurement.treatmentBefore.rate, observedLiveMetric: measurement.treatmentAfter.rate, dataOrigin: 'live_observed' })
-        .where(eq(experiments.id, exp.id));
+        .set({ status: 'measured', baselineMetric: measurement.treatmentBefore.rate,
+          observedLiveMetric: measurement.treatmentAfter.rate, confidenceInterval: measurement.confidenceInterval })
+        .where(and(eq(experiments.tenantId, req.tenantCtx.tenantId), eq(experiments.id, exp.id),
+          inArray(experiments.status, ['running', 'measured'])));
     }
     return { experimentId, measurement };
   });
@@ -1296,9 +1403,11 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     if (!measured) return reply.code(404).send({ error: 'Experiment not found' });
     const { exp, measurement } = measured;
     if (exp.strategyKey !== row.strategyKey) return reply.code(409).send({ error: 'Experiment did not test this strategy' });
-    if (exp.status === 'learned') return reply.code(409).send({ error: 'This outcome has already been learned' });
-    if (measurement.status === 'insufficient_sample') {
-      return reply.code(409).send({ error: 'Not enough live observations before and after the change to learn from', measurement });
+    if (!['running', 'measured'].includes(exp.status) || exp.dataOrigin !== 'live_observed' || row.status !== 'active') {
+      return reply.code(409).send({ error: 'Learning requires an active strategy and an unused live experiment.' });
+    }
+    if (!measurement.controlled || measurement.status === 'insufficient_sample' || measurement.status === 'inconclusive') {
+      return reply.code(409).send({ error: 'Learning requires a complete controlled cohort and a confidence interval excluding zero.', measurement });
     }
 
     const currentRecord: StrategyRecord = {
@@ -1308,7 +1417,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     };
     const regression = detectStrategyRegression(currentRecord, {
       verifiedLiveLift: measurement.netLift,
-      status: measurement.status === 'inconclusive' ? 'no_effect' : measurement.status,
+      status: measurement.status,
     });
     const next = learnFromVerifiedOutcome(currentRecord, {
       verifiedLiveLift: measurement.netLift,
@@ -1316,51 +1425,63 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       succeeded: measurement.succeeded,
     });
 
-    // Archive prior version snapshot (superseded) so rollback can always restore previous verified weights
-    const snapshotId = `strat_v${row.version}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
-    await db.insert(strategyMemory).values({
-      id: snapshotId,
-      tenantId: row.tenantId,
-      strategyKey: row.strategyKey,
-      name: row.name,
-      description: row.description,
-      applicableEngines: row.applicableEngines,
-      applicableIntents: row.applicableIntents,
-      limitations: row.limitations,
-      version: row.version,
-      status: 'superseded',
-      successes: row.successes,
-      failures: row.failures,
-      avgLift: row.avgLift,
-      avgCostCents: row.avgCostCents,
-      confidence: row.confidence,
-      expiresAt: row.expiresAt,
-      updatedAt: row.updatedAt,
-    });
+    // A concurrent learner must not consume this outcome twice or promote a stale strategy version.
+    return db.transaction(async tx => {
+      const [claimed] = await tx.update(experiments).set({
+        status: regression.shouldRollback ? 'rolled_back' : 'learned',
+        baselineMetric: measurement.treatmentBefore.rate, observedLiveMetric: measurement.treatmentAfter.rate,
+        confidenceInterval: measurement.confidenceInterval,
+      }).where(and(eq(experiments.id, exp.id), eq(experiments.tenantId, row.tenantId),
+        inArray(experiments.status, ['running', 'measured']))).returning();
+      if (!claimed) throw httpError(409, 'This experiment was already consumed.');
+      // Archive prior version snapshot (superseded) so rollback can always restore previous verified weights
+      const snapshotId = `strat_v${row.version}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      await tx.insert(strategyMemory).values({
+        id: snapshotId,
+        tenantId: row.tenantId,
+        strategyKey: row.strategyKey,
+        name: row.name,
+        description: row.description,
+        applicableEngines: row.applicableEngines,
+        applicableIntents: row.applicableIntents,
+        limitations: row.limitations,
+        version: row.version,
+        status: 'superseded',
+        successes: row.successes,
+        failures: row.failures,
+        avgLift: row.avgLift,
+        avgCostCents: row.avgCostCents,
+        confidence: row.confidence,
+        expiresAt: row.expiresAt,
+        updatedAt: row.updatedAt,
+      });
 
-    const [updated] = await db
-      .update(strategyMemory)
-      .set({
-        version: next.version,
-        status: regression.shouldRollback ? 'rolled_back' : 'active',
-        successes: next.successes,
-        failures: next.failures,
-        avgLift: next.avgLift,
-        avgCostCents: next.avgCostCents,
-        confidence: next.confidence,
-        updatedAt: new Date(),
-      })
-      .where(eq(strategyMemory.id, strategyId))
-      .returning();
-    await db.update(experiments).set({ status: regression.shouldRollback ? 'rolled_back' : 'learned' }).where(eq(experiments.id, exp.id));
-    await recordAudit(req.tenantCtx, 'strategy.learned', 'strategy_memory', strategyId, {
-      experimentId: exp.id,
-      netLift: measurement.netLift,
-      status: measurement.status,
-      regressionBlocked: regression.shouldRollback,
-      snapshotId,
+      const [updated] = await tx
+        .update(strategyMemory)
+        .set({
+          version: next.version,
+          status: regression.shouldRollback ? 'rolled_back' : 'active',
+          successes: next.successes,
+          failures: next.failures,
+          avgLift: next.avgLift,
+          avgCostCents: next.avgCostCents,
+          confidence: next.confidence,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(strategyMemory.id, strategyId), eq(strategyMemory.tenantId, row.tenantId),
+          eq(strategyMemory.version, row.version), eq(strategyMemory.status, 'active')))
+        .returning();
+      if (!updated) throw httpError(409, 'The strategy changed during learning. Review its latest version.');
+      await tx.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID(), tenantId: row.tenantId, actorId: req.tenantCtx.userId,
+        action: 'strategy.learned', resourceType: 'strategy_memory', resourceId: strategyId,
+        metadata: {
+          experimentId: exp.id, netLift: measurement.netLift, status: measurement.status,
+          regressionBlocked: regression.shouldRollback, snapshotId, measurement,
+        },
+      });
+      return { strategy: updated, measurement, regression, previousSnapshotId: snapshotId };
     });
-    return { strategy: updated, measurement, regression, previousSnapshotId: snapshotId };
   });
 
   // Reversible Strategy Rollback: restores prior superseded verified snapshot with full audit trail
@@ -1686,6 +1807,9 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     return { auditLogs: rows };
   });
 
+  registerSearchPerformance(app, db);
+  registerWebsiteInvestigation(app, db);
+  registerPageIntelligence(app, db);
   registerCompletionRoutes(app, { db, queue, masterKey, fetchImpl: options.fetchImpl, recordAudit });
 
   return app;

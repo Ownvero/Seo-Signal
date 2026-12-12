@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   and,
   approvals,
+  auditLogs,
   automationTasks,
   backlinks,
   contentDocuments,
@@ -14,6 +15,8 @@ import {
   eq,
   generatedReports,
   keywords,
+  sql,
+  inArray,
   opportunities,
   pageAudits,
   projects,
@@ -55,6 +58,7 @@ import {
 import {
   buildCsvExport,
   buildWhiteLabelHtmlReport,
+  executiveSummary,
   buildWhiteLabelPdfReport,
   EXECUTABLE_WORKFORCE,
   publishViaConnector,
@@ -63,7 +67,9 @@ import {
   type PublishConnectorConfig,
   type SpecialistAgentId,
 } from '@signal/content-execution';
-import { requirePermission } from './auth.js';
+import { registerResearchGrid } from './research-grid.js';
+import { legacyCrawlDiff } from './website-investigation.js';
+import { httpError, requirePermission } from './auth.js';
 import { persistAudit, resolveProviderKeys } from './job-runtime.js';
 import { runMeteredOperation } from './metered-execution.js';
 import { testProviderConnection } from './integration-tester.js';
@@ -119,6 +125,9 @@ function mapMeteredError(err: unknown): { code: number; body: Record<string, unk
   if (err instanceof SearchProviderUnavailableError) {
     return { code: 424, body: { code: err.code, error: err.message, remediation: err.remediation } };
   }
+  if (err instanceof Error && err.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+    return { code: 409, body: { code: 'IDEMPOTENCY_CONFLICT', error: 'This key was used for a different request.' } };
+  }
   if (err instanceof Error && err.message.startsWith('DUPLICATE_IN_FLIGHT')) {
     return { code: 409, body: { code: 'DUPLICATE_IN_FLIGHT', error: err.message } };
   }
@@ -127,6 +136,22 @@ function mapMeteredError(err: unknown): { code: number; body: Record<string, unk
 
 export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionRouteDeps): void {
   const { db, queue, masterKey, fetchImpl, recordAudit } = deps;
+
+  // PostgreSQL JSONB may reorder keys. Bind an approval and its receipt to the
+  // exact reviewed target without copying connector configuration into the approval.
+  function publicationSignature(purpose: 'approval' | 'receipt', values: unknown[]) {
+    const canonical = JSON.stringify(values, (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+        : value);
+    return crypto.createHmac('sha256', masterKey).update('signal:publication:v1:' + purpose + '\0').update(canonical).digest('hex');
+  }
+
+  function reviewedPublication(id: string, doc: typeof contentDocuments.$inferSelect,
+    connector: typeof publishConnectors.$inferSelect, evidence: string) {
+    return publicationSignature('approval', [id, doc.tenantId, doc.projectId, doc.id, doc.version, doc.title,
+      doc.bodyMarkdown, doc.previousBodyMarkdown, evidence, connector.id, connector.kind, connector.config]);
+  }
 
   async function getScopedProject(tenantId: string, projectId: string) {
     const [proj] = await db
@@ -216,6 +241,8 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     return { revoked: true, provider, keyName };
   });
 
+  registerResearchGrid(app, db);
+
   // 2. Search Intelligence: ALL paid DataForSEO operations routed through atomic budget reservation + idempotency
   app.post('/api/projects/:projectId/research/keywords', async (req, reply) => {
     requirePermission(req, 'research:run');
@@ -264,7 +291,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
                 difficulty: kw.difficulty,
                 cpcPence: kw.cpcPence,
                 source: 'dataforseo',
-                dataOrigin: 'live_observed',
+                dataOrigin: 'provider_estimate',
               })
               .onConflictDoNothing()
               .returning();
@@ -369,7 +396,19 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
             market: project.market,
             language: project.language,
           });
-          return { data: { domainExplorer: result }, actualCostCents: result.costCents };
+          // Preserve the provider contract while adding the view's page roll-up from the sampled terms.
+          const pages = new Map<string, number>();
+          for (const item of result.topKeywords) {
+            if (item.url) pages.set(item.url, (pages.get(item.url) ?? 0) + 1);
+          }
+          const domainExplorer = {
+            ...result,
+            organicKeywordsCount: result.organicKeywordsTotal,
+            estimatedTrafficEtv: result.estimatedTrafficMonthly,
+            topPages: Array.from(pages, ([url, organicKeywords]) => ({ url, organicKeywords, etv: null }))
+              .sort((a, b) => b.organicKeywords - a.organicKeywords),
+          };
+          return { data: { domainExplorer }, actualCostCents: result.costCents };
         },
       });
       return { ...metered.data, jobId: metered.jobId, deduplicated: metered.deduplicated };
@@ -434,12 +473,17 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const [snaps, blRows, kwRows] = await Promise.all([
+    const [snaps, blRows] = await Promise.all([
       db.select().from(rankSnapshots).where(and(eq(rankSnapshots.tenantId, req.tenantCtx.tenantId), eq(rankSnapshots.projectId, projectId))).orderBy(desc(rankSnapshots.observedAt)).limit(100),
-      db.select().from(backlinks).where(and(eq(backlinks.tenantId, req.tenantCtx.tenantId), eq(backlinks.projectId, projectId))).limit(100),
-      db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))),
+      db.select().from(backlinks).where(and(eq(backlinks.tenantId, req.tenantCtx.tenantId), eq(backlinks.projectId, projectId)))
+        .orderBy(desc(backlinks.lastSeenAt), desc(backlinks.id)).limit(100),
     ]);
-
+    // Match only snapshot terms through keywords_project_term_uidx, even for million-row inventories.
+    const terms = [...new Set(snaps.map(s => s.term.toLowerCase()))];
+    const kwRows = terms.length ? await db.select({
+      term: keywords.term, monthlyVolume: keywords.monthlyVolume, difficulty: keywords.difficulty,
+    }).from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId),
+      inArray(sql`lower(${keywords.term})`, terms))) : [];
     const kwMap = new Map(kwRows.map((k) => [k.term.toLowerCase(), k]));
     const contentGaps = computeContentGaps({
       brandDomains: [project.primaryDomain, ...project.additionalDomains],
@@ -459,7 +503,13 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       }),
     });
 
-    return { rankSnapshots: snaps, backlinks: blRows, contentGaps };
+    return {
+      rankSnapshots: snaps, backlinks: blRows,
+      contentGaps: contentGaps.map(gap => {
+        const best = gap.competitorRanks.reduce((a, b) => a.rank < b.rank ? a : b);
+        return { ...gap, leadingCompetitor: best.domain, competitorBestRank: best.rank };
+      }),
+    };
   });
 
   // 3. RFC-4180 CSV Import (Keywords or Backlinks — keeps unknowns strictly NULL, bounded to 500 rows / 512 KB)
@@ -470,39 +520,34 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
     const body = req.body as { kind?: 'keywords' | 'backlinks'; csv?: string };
-    if (!body?.csv?.trim() || (body.kind !== 'keywords' && body.kind !== 'backlinks')) {
+    if (typeof body?.csv !== 'string' || !body.csv.trim() || body.csv.includes('\0') || (body.kind !== 'keywords' && body.kind !== 'backlinks')) {
       return reply.code(400).send({ error: 'kind ("keywords" | "backlinks") and csv are required' });
     }
-    if (body.csv.length > 512_000) {
+    if (Buffer.byteLength(body.csv, 'utf8') > 512_000) {
       return reply.code(413).send({ error: 'CSV payload exceeds maximum 512 KB per import batch' });
     }
 
     if (body.kind === 'keywords') {
       const parsed = importKeywordsFromCsv(body.csv, project.brandAliases).slice(0, 500);
-      let imported = 0;
-      for (const k of parsed) {
-        const r = await db
-          .insert(keywords)
-          .values({
-            id: `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
-            tenantId: req.tenantCtx.tenantId,
-            projectId,
-            term: k.term,
-            cluster: k.cluster,
-            intent: k.intent,
-            market: project.market,
-            monthlyVolume: k.monthlyVolume,
-            difficulty: k.difficulty,
-            currentRank: k.currentRank,
-            cpcPence: k.cpcPence,
-            targetUrl: k.targetUrl,
-            source: 'csv_import',
-            dataOrigin: 'imported',
-          })
-          .onConflictDoNothing()
-          .returning();
-        if (r.length > 0) imported += 1;
-      }
+      // One statement keeps the batch atomic and avoids a network round trip per keyword.
+      const rows = parsed.map(k => ({
+        id: 'kw_' + crypto.randomUUID(),
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        term: k.term,
+        cluster: k.cluster,
+        intent: k.intent,
+        market: project.market,
+        monthlyVolume: k.monthlyVolume,
+        difficulty: k.difficulty,
+        currentRank: k.currentRank,
+        previousRank: k.previousRank,
+        cpcPence: k.cpcPence,
+        targetUrl: k.targetUrl,
+        source: k.cpcCurrency ? 'csv_' + k.cpcCurrency.toLowerCase() : 'csv_import',
+        dataOrigin: 'imported',
+      }));
+      const imported = rows.length ? (await db.insert(keywords).values(rows).onConflictDoNothing().returning()).length : 0;
       await recordAudit(req.tenantCtx, 'csv.import_keywords', 'project', projectId, { rows: parsed.length, imported });
       return reply.code(201).send({ kind: 'keywords', parsed: parsed.length, imported });
     }
@@ -552,12 +597,14 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         let persisted = 0;
         for (const r of rows.slice(0, 100)) {
           if (!r.query?.trim()) continue;
-          await db
+          const saved = await db
             .insert(keywords)
             .values({
               id: `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
               tenantId: req.tenantCtx.tenantId,
               projectId,
+              market: project.market,
+              source: body.provider,
               term: r.query.trim(),
               intent: classifyKeywordIntent(r.query.trim(), project.brandAliases),
               cluster: r.query.trim().split(/\s+/).slice(0, 2).join(' ').toLowerCase(),
@@ -568,8 +615,8 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
               aiOverviewPresent: false,
               dataOrigin: 'live_observed',
             })
-            .onConflictDoNothing();
-          persisted += 1;
+            .onConflictDoNothing().returning();
+          persisted += saved.length;
         }
         await recordAudit(req.tenantCtx, 'integration.sync_gsc', 'project', projectId, { rows: rows.length, persisted });
         return { provider: 'gsc', rows, persisted };
@@ -586,12 +633,14 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         let persisted = 0;
         for (const r of rows.slice(0, 100)) {
           if (!r.query?.trim()) continue;
-          await db
+          const saved = await db
             .insert(keywords)
             .values({
               id: `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
               tenantId: req.tenantCtx.tenantId,
               projectId,
+              market: project.market,
+              source: body.provider,
               term: r.query.trim(),
               intent: classifyKeywordIntent(r.query.trim(), project.brandAliases),
               cluster: r.query.trim().split(/\s+/).slice(0, 2).join(' ').toLowerCase(),
@@ -602,8 +651,8 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
               aiOverviewPresent: false,
               dataOrigin: 'live_observed',
             })
-            .onConflictDoNothing();
-          persisted += 1;
+            .onConflictDoNothing().returning();
+          persisted += saved.length;
         }
         await recordAudit(req.tenantCtx, 'integration.sync_bing_webmaster', 'project', projectId, { rows: rows.length, persisted });
         return { provider: 'bing_webmaster', rows, persisted };
@@ -637,16 +686,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       .orderBy(desc(crawlRuns.startedAt))
       .limit(20);
 
-    let diffFromPrevious: { resolvedIssueCodes: string[]; newIssueCodes: string[]; readinessDelta: number } | null = null;
-    if (runs.length >= 2) {
-      const latestCodes = new Set(((runs[0]!.groupedIssues as Array<{ code?: string }>) ?? []).map((i) => String(i.code ?? '')));
-      const prevCodes = new Set(((runs[1]!.groupedIssues as Array<{ code?: string }>) ?? []).map((i) => String(i.code ?? '')));
-      diffFromPrevious = {
-        resolvedIssueCodes: Array.from(prevCodes).filter((c) => c && !latestCodes.has(c)),
-        newIssueCodes: Array.from(latestCodes).filter((c) => c && !prevCodes.has(c)),
-        readinessDelta: Math.round((runs[0]!.avgReadinessScore - runs[1]!.avgReadinessScore) * 10) / 10,
-      };
-    }
+    const diffFromPrevious = await legacyCrawlDiff(db, runs);
     return { crawls: runs, diffFromPrevious };
   });
 
@@ -673,6 +713,9 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const previousHashes = new Map(priorAudits.map((a) => [a.url, a.contentHash]));
 
     const runId = `crawl_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    // Record the actual fetch window. The database insertion time can be
+    // later than finishedAt, which would invalidate a historical comparison.
+    const startedAt = new Date();
     const crawl = await runMultiPageSiteCrawl({ seedUrl, maxPages, previousHashes });
 
     const [savedRun] = await db
@@ -693,6 +736,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         groupedIssues: crawl.groupedIssues as unknown as Array<Record<string, unknown>>,
         avgReadinessScore: crawl.avgReadinessScore,
         dataOrigin: 'live_observed',
+        startedAt,
         finishedAt: new Date(),
       })
       .returning();
@@ -949,59 +993,107 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const [doc] = await db
-      .select()
-      .from(contentDocuments)
-      .where(and(eq(contentDocuments.id, documentId), eq(contentDocuments.projectId, projectId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
-    if (!doc) return reply.code(404).send({ error: 'Document not found' });
-
-    const body = req.body as { title?: string; bodyMarkdown?: string; sourceEvidenceText?: string; submitForApproval?: boolean; connectorId?: string };
-    const nextBody = body.bodyMarkdown ?? doc.bodyMarkdown;
-    const factualGate = evaluateFactualFidelity({
-      candidateText: nextBody,
-      sourceEvidenceText: body.sourceEvidenceText?.trim() || '',
-      brandName: project.name,
-    });
-    const nextVersion = doc.version + 1;
-
-    const [updated] = await db
-      .update(contentDocuments)
-      .set({
-        title: body.title ?? doc.title,
-        previousBodyMarkdown: doc.bodyMarkdown,
-        bodyMarkdown: nextBody,
-        version: nextVersion,
-        factualGateReport: factualGate as unknown as Record<string, unknown>,
-        status: body.submitForApproval && factualGate.passed ? 'pending_approval' : 'draft',
-        updatedAt: new Date(),
-      })
-      .where(eq(contentDocuments.id, documentId))
-      .returning();
-
-    let approval = null;
-    if (body.submitForApproval && factualGate.passed) {
-      const [createdAppr] = await db
-        .insert(approvals)
-        .values({
-          id: `appr_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
-          tenantId: req.tenantCtx.tenantId,
-          projectId,
-          entityType: 'content_publish',
-          entityId: documentId,
-          title: `Publish "${updated!.title}" (v${nextVersion})`,
-          summary: `Version-bound publish approval for v${nextVersion}. Factual Fidelity Gate: ${factualGate.score}/100.`,
-          beforeSnapshot: { version: doc.version, bodyMarkdown: doc.bodyMarkdown },
-          afterSnapshot: { version: nextVersion, bodyMarkdown: nextBody, sourceEvidenceText: body.sourceEvidenceText ?? '' },
-          contentVersion: nextVersion,
-          connectorId: body.connectorId ?? null,
-          status: 'pending_approval',
-          requestedBy: `user:${req.tenantCtx.userId}`,
-        })
-        .returning();
-      approval = createdAppr ?? null;
+    const body = req.body as {
+      title?: string; bodyMarkdown?: string; sourceEvidenceText?: string; submitForApproval?: boolean;
+      connectorId?: string; expectedVersion?: number; expectedStatus?: string; autosave?: boolean;
+    };
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      [body.title, body.bodyMarkdown, body.connectorId, body.expectedStatus].some(
+        value => value !== undefined && (typeof value !== 'string' || !value.trim())) ||
+      (body.sourceEvidenceText !== undefined && typeof body.sourceEvidenceText !== 'string') ||
+      [body.autosave, body.submitForApproval].some(value => value !== undefined && typeof value !== 'boolean') ||
+      (body.expectedVersion !== undefined && (!Number.isSafeInteger(body.expectedVersion) || body.expectedVersion < 1)) ||
+      (body.autosave && (!body.expectedVersion || body.submitForApproval || body.connectorId || !body.bodyMarkdown))) {
+      return reply.code(400).send({ error: 'Invalid revision fields or missing autosave version' });
     }
+    const { computeLineDiff } = await import('@signal/content-execution');
+    const scope = and(eq(contentDocuments.id, documentId), eq(contentDocuments.projectId, projectId),
+      eq(contentDocuments.tenantId, req.tenantCtx.tenantId));
+    const result = await db.transaction(async (tx) => {
+      const [doc] = await tx.select().from(contentDocuments).where(scope).for('update');
+      if (!doc) return { code: 404, error: 'Document not found' };
+      if (doc.status === 'publishing' || doc.status === 'rolling_back' ||
+        (body.expectedVersion !== undefined && doc.version !== body.expectedVersion) ||
+        (body.expectedStatus !== undefined && doc.status !== body.expectedStatus) ||
+        (body.autosave && doc.status !== 'draft')) {
+        return { code: 409, error: 'The document has changed. Reload the latest revision before saving.' };
+      }
+      if (body.submitForApproval && body.expectedVersion !== undefined &&
+        (!body.sourceEvidenceText?.trim() || body.sourceEvidenceText.trim() === (body.bodyMarkdown ?? doc.bodyMarkdown).trim())) {
+        return { code: 400, error: 'Supply separate source evidence before requesting approval.' };
+      }
+      let connector: typeof publishConnectors.$inferSelect | undefined;
+      if (body.submitForApproval && body.connectorId) {
+        [connector] = await tx.select().from(publishConnectors)
+          .where(and(eq(publishConnectors.id, body.connectorId), eq(publishConnectors.enabled, true),
+            eq(publishConnectors.projectId, projectId), eq(publishConnectors.tenantId, req.tenantCtx.tenantId)));
+        if (!connector) return { code: 400, error: 'Choose an enabled connector for this project' };
+      }
+      // Bound additional history per brief. The existing previousBodyMarkdown still covers oversized drafts.
+      const prior = doc.briefJson?.revisionHistory;
+      const revisionHistory = [
+        { version: doc.version, title: doc.title, bodyMarkdown: doc.bodyMarkdown, updatedAt: doc.updatedAt },
+        ...(Array.isArray(prior) ? prior.slice(0, 4) : []),
+      ];
+      while (revisionHistory.length && Buffer.byteLength(JSON.stringify(revisionHistory)) > 512 * 1024) {
+        revisionHistory.pop();
+      }
+      const nextBody = body.bodyMarkdown ?? doc.bodyMarkdown;
+      const factualGate = evaluateFactualFidelity({
+        candidateText: nextBody,
+        sourceEvidenceText: body.sourceEvidenceText?.trim() || '',
+        brandName: project.name,
+      });
+      const nextVersion = doc.version + 1;
 
-    return { document: updated, factualGate, approval };
+      const [updated] = await tx
+        .update(contentDocuments)
+        .set({
+          title: body.title ?? doc.title,
+          previousBodyMarkdown: doc.bodyMarkdown,
+          briefJson: { ...doc.briefJson, revisionHistory },
+          bodyMarkdown: nextBody,
+          version: nextVersion,
+          factualGateReport: factualGate as unknown as Record<string, unknown>,
+          status: body.submitForApproval && factualGate.passed ? 'pending_approval' : 'draft',
+          updatedAt: new Date(),
+        })
+        .where(scope)
+        .returning();
+
+      let approval = null;
+      if (body.submitForApproval && factualGate.passed) {
+        const id = 'appr_' + crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+        const evidence = body.sourceEvidenceText ?? '';
+        const [createdAppr] = await tx
+          .insert(approvals)
+          .values({
+            id,
+            tenantId: req.tenantCtx.tenantId,
+            projectId,
+            entityType: 'content_publish',
+            entityId: documentId,
+            title: `Publish "${updated!.title}" (v${nextVersion})`,
+            summary: `Version-bound publish approval for v${nextVersion}. Factual Fidelity Gate: ${factualGate.score}/100.`,
+            beforeSnapshot: { version: doc.version, bodyMarkdown: doc.bodyMarkdown },
+            afterSnapshot: {
+              version: nextVersion, bodyMarkdown: nextBody, sourceEvidenceText: evidence,
+              ...(connector ? { publicationSignature: reviewedPublication(id, updated!, connector, evidence) } : {}),
+            },
+            contentVersion: nextVersion,
+            connectorId: body.connectorId ?? null,
+            status: 'pending_approval',
+            requestedBy: `user:${req.tenantCtx.userId}`,
+          })
+          .returning();
+        if (!createdAppr) throw new Error('Approval was not created');
+        approval = createdAppr;
+      }
+
+      return { document: { ...updated, diff: computeLineDiff(doc.bodyMarkdown, nextBody) }, factualGate, approval };
+    });
+    if ('code' in result) return reply.code(result.code!).send({ error: result.error });
+    return result;
   });
 
   // 9. Publishing Connectors (WordPress, GitHub PR, Authenticated Webhook) & Version-Bound External Execution
@@ -1117,133 +1209,133 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     return { deleted: true, connectorId };
   });
 
-  app.post('/api/approvals/:approvalId/publish', async (req, reply) => {
+  // Commit the claim before contacting a CMS. Never retry an uncertain write
+  // automatically or hold locks across the remote operation.
+  async function executePublication(req: FastifyRequest, rollback: boolean) {
     requirePermission(req, 'content:approve');
+    const { tenantId, userId } = req.tenantCtx;
     const { approvalId } = req.params as { approvalId: string };
-    const body = req.body as { connectorId?: string; sourceEvidenceText?: string };
+    const body = (req.body ?? {}) as { connectorId?: string; sourceEvidenceText?: string };
+    const pending = rollback ? 'rolling_back' : 'publishing';
+    const scope = and(eq(approvals.tenantId, tenantId), eq(approvals.id, approvalId));
+    const audit = (action: string) => ({
+      id: 'aud_' + crypto.randomUUID(), tenantId, actorId: userId,
+      action, resourceType: 'approval', resourceId: approvalId,
+    });
 
-    const [appr] = await db
-      .select()
-      .from(approvals)
-      .where(and(eq(approvals.id, approvalId), eq(approvals.tenantId, req.tenantCtx.tenantId)));
-    if (!appr) return reply.code(404).send({ error: 'Approval not found' });
-
-    const connectorId = body?.connectorId ?? appr.connectorId;
-    if (!connectorId) {
-      return reply.code(400).send({ error: 'connectorId is required to execute external publish' });
-    }
-    const [conn] = await db
-      .select()
-      .from(publishConnectors)
-      .where(and(eq(publishConnectors.id, connectorId), eq(publishConnectors.tenantId, req.tenantCtx.tenantId)));
-    if (!conn) return reply.code(404).send({ error: 'Publish connector not found' });
-
-    const [doc] = await db
-      .select()
-      .from(contentDocuments)
-      .where(and(eq(contentDocuments.id, appr.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
-    if (!doc) return reply.code(404).send({ error: 'Content document not found' });
-
-    if (appr.contentVersion != null && doc.version !== appr.contentVersion) {
-      return reply.code(409).send({
-        code: 'STALE_APPROVAL',
-        error: `Approval is bound to version v${appr.contentVersion}, but document is now at v${doc.version}. Re-submit for approval before publishing.`,
-      });
-    }
-
-    const [project] = await db.select().from(projects).where(eq(projects.id, doc.projectId));
-    const secretProvider = conn.kind === 'github_pr' ? 'github' : conn.kind;
-    const secretKeyName = conn.kind === 'webhook' ? 'signing_secret' : 'api_key';
-    const credential =
-      (await resolveSecretValue(req.tenantCtx.tenantId, secretProvider, secretKeyName)) ??
-      (await resolveSecretValue(req.tenantCtx.tenantId, secretProvider, 'api_key'));
-
-    try {
-      const receipt = await publishViaConnector({
-        connector: { kind: conn.kind as ConnectorKind, ...(conn.config as Omit<PublishConnectorConfig, 'kind'>) },
-        credential,
-        title: doc.title,
-        markdownBody: doc.bodyMarkdown,
-        sourceEvidenceText:
-          body?.sourceEvidenceText?.trim() || String((appr.afterSnapshot as Record<string, unknown> | null)?.sourceEvidenceText ?? ''),
-        brandName: project?.name ?? 'Brand',
-        documentVersion: doc.version,
-        approvedContentVersion: appr.contentVersion,
-        approvalStatus: appr.status === 'approved' || appr.status === 'executed' ? 'approved' : appr.status,
-        fetchImpl,
-      });
-
-      await db
-        .update(approvals)
-        .set({
-          status: 'executed',
-          connectorId: conn.id,
-          externalVerification: receipt as unknown as Record<string, unknown>,
-          decidedAt: new Date(),
-        })
-        .where(eq(approvals.id, approvalId));
-
-      await db
-        .update(contentDocuments)
-        .set({ status: 'published', publishedAt: new Date(), updatedAt: new Date() })
-        .where(eq(contentDocuments.id, doc.id));
-
-      await recordAudit(req.tenantCtx, 'content.published_external', 'content_document', doc.id, {
-        connector: conn.kind,
-        externalUrl: receipt.externalUrl,
-      });
-      return { receipt };
-    } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : 'External publish failed' });
-    }
-  });
-
-  app.post('/api/approvals/:approvalId/rollback-external', async (req, reply) => {
-    requirePermission(req, 'content:approve');
-    const { approvalId } = req.params as { approvalId: string };
-    const [appr] = await db
-      .select()
-      .from(approvals)
-      .where(and(eq(approvals.id, approvalId), eq(approvals.tenantId, req.tenantCtx.tenantId)));
-    if (!appr) return reply.code(404).send({ error: 'Approval not found' });
-
-    const ext = appr.externalVerification as { connectorKind?: ConnectorKind; rollbackMetadata?: Record<string, unknown> } | null;
-    if (!ext?.connectorKind || !ext?.rollbackMetadata) {
-      return reply.code(400).send({ error: 'No external publish receipt available to roll back' });
-    }
-    const [doc] = await db
-      .select()
-      .from(contentDocuments)
-      .where(and(eq(contentDocuments.id, appr.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
-
-    const secretProvider = ext.connectorKind === 'github_pr' ? 'github' : ext.connectorKind;
-    const secretKeyName = ext.connectorKind === 'webhook' ? 'signing_secret' : 'api_key';
-    const credential =
-      (await resolveSecretValue(req.tenantCtx.tenantId, secretProvider, secretKeyName)) ??
-      (await resolveSecretValue(req.tenantCtx.tenantId, secretProvider, 'api_key'));
-
-    try {
-      const rb = await rollbackViaConnector({
-        connectorKind: ext.connectorKind,
-        credential,
-        rollbackMetadata: ext.rollbackMetadata,
-        previousMarkdown: doc?.previousBodyMarkdown ?? '',
-        fetchImpl,
-      });
-
-      await db.update(approvals).set({ status: 'rolled_back', decidedAt: new Date() }).where(eq(approvals.id, approvalId));
-      if (doc && doc.previousBodyMarkdown) {
-        await db
-          .update(contentDocuments)
-          .set({ bodyMarkdown: doc.previousBodyMarkdown, status: 'rolled_back', version: doc.version + 1, updatedAt: new Date() })
-          .where(eq(contentDocuments.id, doc.id));
+    const claim = await db.transaction(async tx => {
+      const [appr] = await tx.select().from(approvals).where(scope).for('update');
+      if (!appr) throw httpError(404, 'Approval not found');
+      if (appr.entityType !== 'content_publish' || appr.status !== (rollback ? 'executed' : 'approved')
+        || !appr.connectorId || !appr.contentVersion || !appr.decidedBy) {
+        throw httpError(409, 'This action requires a version and connector bound to the correct approval state.');
       }
-      await recordAudit(req.tenantCtx, 'content.rolled_back_external', 'approval', approvalId, { details: rb.details });
-      return { rollback: rb };
-    } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : 'External rollback failed' });
+      const [project] = await tx.select().from(projects)
+        .where(and(eq(projects.tenantId, tenantId), eq(projects.id, appr.projectId)));
+      const docScope = and(eq(contentDocuments.id, appr.entityId), eq(contentDocuments.tenantId, tenantId),
+        eq(contentDocuments.projectId, appr.projectId), eq(contentDocuments.version, appr.contentVersion));
+      const [doc] = await tx.select().from(contentDocuments).where(docScope).for('update');
+      if (!project || !doc || doc.status !== (rollback ? 'published' : 'approved')
+        || doc.bodyMarkdown !== appr.afterSnapshot?.bodyMarkdown || !doc.previousBodyMarkdown
+        || doc.previousBodyMarkdown !== appr.beforeSnapshot?.bodyMarkdown) {
+        throw httpError(409, 'The approved revision is no longer current. Review the latest revision.');
+      }
+      const [connector] = await tx.select().from(publishConnectors)
+        .where(and(eq(publishConnectors.tenantId, tenantId), eq(publishConnectors.projectId, appr.projectId),
+          eq(publishConnectors.id, appr.connectorId), eq(publishConnectors.enabled, true))).for('share');
+      const evidence = appr.afterSnapshot?.sourceEvidenceText;
+      if (!connector || typeof evidence !== 'string' || !evidence.trim() || evidence.trim() === doc.bodyMarkdown.trim()
+        || (body.connectorId !== undefined && body.connectorId !== connector.id)
+        || (body.sourceEvidenceText !== undefined && body.sourceEvidenceText !== evidence)) {
+        throw httpError(409, 'Resubmit with independent evidence and an enabled connector for this project.');
+      }
+      const signature = reviewedPublication(appr.id, doc, connector, evidence);
+      if (signature !== appr.afterSnapshot?.publicationSignature) {
+        throw httpError(409, 'The approved publication target changed or was never bound. Submit a new approval.');
+      }
+      const kind = connector.kind as ConnectorKind;
+      const config = { ...connector.config, kind } as PublishConnectorConfig;
+      const target = kind === 'wordpress' ? config.siteUrl : config.endpointUrl;
+      if (kind !== 'github_pr') {
+        try {
+          if (!['wordpress', 'webhook'].includes(kind) || !target ||
+            new URL(assertSafeOutboundUrl(target)).protocol !== 'https:') throw new Error();
+        } catch {
+          throw httpError(400, 'An HTTPS publication target is required.');
+        }
+      }
+      const ext = appr.externalVerification;
+      const metadata = ext?.rollbackMetadata as Record<string, unknown> | undefined;
+      if (rollback && (!metadata || ext?.verified !== true || ext.connectorKind !== kind ||
+        ext.signature !== publicationSignature('receipt', [signature, metadata]))) {
+        throw httpError(409, 'A verified receipt for this publication is required.');
+      }
+      const provider = kind === 'github_pr' ? 'github' : kind;
+      const secrets = await tx.select().from(encryptedSecrets).where(and(
+        eq(encryptedSecrets.tenantId, tenantId), eq(encryptedSecrets.provider, provider),
+        inArray(encryptedSecrets.keyName, kind === 'webhook' ? ['signing_secret', 'api_key'] : ['api_key']),
+      ));
+      const key = secrets.find(s => s.keyName === 'signing_secret') ?? secrets[0];
+      if (!key || (key.projectId !== null && key.projectId !== appr.projectId)) {
+        throw httpError(409, 'A publication credential for this project is required.');
+      }
+      const credential = decryptSecret(key, masterKey);
+      if (!credential.trim()) throw httpError(409, 'A publication credential is required.');
+      await tx.update(approvals).set({ status: pending }).where(scope);
+      await tx.update(contentDocuments).set({ status: pending }).where(docScope);
+      await tx.insert(auditLogs).values(audit('content.' + pending));
+      return { doc, docScope, config, credential, evidence, signature, metadata, brandName: project.name };
+    });
+
+    const { doc, docScope, config, credential, evidence, signature, metadata } = claim;
+    let receipt: Awaited<ReturnType<typeof publishViaConnector>> | undefined;
+    let reversal: Awaited<ReturnType<typeof rollbackViaConnector>> | undefined;
+    try {
+      if (rollback) {
+        reversal = await rollbackViaConnector({
+          connectorKind: config.kind, credential, rollbackMetadata: metadata!,
+          previousMarkdown: doc.previousBodyMarkdown!, fetchImpl,
+        });
+      } else {
+        receipt = await publishViaConnector({
+          connector: config, credential, title: doc.title, markdownBody: doc.bodyMarkdown,
+          sourceEvidenceText: evidence, brandName: claim.brandName, documentVersion: doc.version,
+          approvedContentVersion: doc.version, approvalStatus: 'approved', fetchImpl,
+        });
+      }
+    } catch {
+      // The destination may have accepted a write before the connection failed.
+      // Keep provider errors and request details out of the client and audit log.
     }
-  });
+    const verified = rollback ? reversal?.rolledBack === true : receipt?.verified === true;
+    await db.transaction(async tx => {
+      const [saved] = await tx.update(approvals).set({
+        status: verified ? (rollback ? 'rolled_back' : 'executed') : 'verification_required',
+        ...(receipt ? { externalVerification: {
+          ...receipt, signature: publicationSignature('receipt', [signature, receipt.rollbackMetadata]),
+        } } : {}),
+      }).where(and(scope, eq(approvals.status, pending))).returning();
+      const [updated] = await tx.update(contentDocuments).set({
+        updatedAt: new Date(),
+        ...(!verified ? { status: 'verification_required' } : rollback ? {
+          bodyMarkdown: doc.previousBodyMarkdown!, previousBodyMarkdown: doc.bodyMarkdown,
+          status: 'rolled_back', version: doc.version + 1, publishedAt: null,
+          factualGateReport: { passed: false, issues: ['Revalidate the restored document before publishing.'] },
+        } : { status: 'published', publishedAt: new Date() }),
+      }).where(and(docScope, eq(contentDocuments.status, pending))).returning();
+      if (!saved || !updated) throw httpError(409, 'Publication state changed. Verify the destination manually.');
+      const action = rollback ? 'content.rolled_back_external' : 'content.published_external';
+      await tx.insert(auditLogs).values({
+        ...audit(verified ? action : 'content.verification_required'),
+        metadata: { connector: config.kind, version: doc.version, operation: pending },
+      });
+    });
+    if (!verified) throw httpError(424, 'External result unconfirmed. Verify the destination before taking further action.');
+    return rollback ? { rollback: reversal } : { receipt };
+  }
+
+  app.post('/api/approvals/:approvalId/publish', req => executePublication(req, false));
+  app.post('/api/approvals/:approvalId/rollback-external', req => executePublication(req, true));
 
   // 10. Real Executable AI Workforce Orchestrator (Central Assistant + 6 Specialists)
   app.get('/api/projects/:projectId/automation/tasks', async (req, reply) => {
@@ -1432,14 +1524,22 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const format = body?.format === 'csv' ? 'csv' : body?.format === 'pdf' ? 'pdf' : 'html';
     const dataset = body?.dataset ?? 'executive';
 
+    const currency = /^[A-Z]{3}$/.test(project.currency) ? project.currency : 'project currency';
     const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, req.tenantCtx.tenantId));
+    // Read only the requested CSV dataset. Legacy CSV with no dataset uses opportunities.
+    const executive = format !== 'csv';
     const [kwRows, auditRows, crawlRows, obsRows, oppRows, revRows] = await Promise.all([
-      db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))),
-      db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, req.tenantCtx.tenantId), eq(pageAudits.projectId, projectId))),
-      db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, req.tenantCtx.tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1),
-      db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId))),
-      db.select().from(opportunities).where(and(eq(opportunities.tenantId, req.tenantCtx.tenantId), eq(opportunities.projectId, projectId))).orderBy(desc(opportunities.priorityScore)),
-      db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, req.tenantCtx.tenantId), eq(revenueEvents.projectId, projectId))),
+      format === 'csv' && dataset === 'keywords' ? db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))) : [],
+      executive || dataset === 'audits'
+        ? db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, req.tenantCtx.tenantId), eq(pageAudits.projectId, projectId))) : [],
+      executive
+        ? db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, req.tenantCtx.tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1) : [],
+      executive || dataset === 'visibility'
+        ? db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId))) : [],
+      executive || !['keywords', 'audits', 'visibility', 'revenue'].includes(dataset)
+        ? db.select().from(opportunities).where(and(eq(opportunities.tenantId, req.tenantCtx.tenantId), eq(opportunities.projectId, projectId))).orderBy(desc(opportunities.priorityScore)) : [],
+      executive || dataset === 'revenue'
+        ? db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, req.tenantCtx.tenantId), eq(revenueEvents.projectId, projectId))) : [],
     ]);
 
     let payloadText = '';
@@ -1448,8 +1548,11 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     if (format === 'csv') {
       if (dataset === 'keywords') {
         payloadText = buildCsvExport(
-          ['Term', 'Cluster', 'Intent', 'Volume', 'Difficulty', 'Rank', 'CPC (pence)', 'AI Overview', 'Origin'],
-          kwRows.map((k) => [k.term, k.cluster, k.intent, k.monthlyVolume, k.difficulty, k.currentRank, k.cpcPence, k.aiOverviewPresent, k.dataOrigin]),
+          ['Term', 'Cluster', 'Intent', 'Volume', 'Difficulty', 'Rank', 'CPC (minor units)', 'AI Overview', 'Origin', 'CPC Currency', 'Source'],
+          kwRows.map((k) => [k.term, k.cluster, k.intent, k.monthlyVolume, k.difficulty, k.currentRank, k.cpcPence, k.aiOverviewPresent || null,
+            k.source === 'dataforseo' ? 'provider_estimate' : k.dataOrigin,
+            k.source === 'dataforseo' || k.source === 'csv_usd' ? 'USD' : k.source === 'csv_gbp' || k.dataOrigin === 'demo_seed' ? 'GBP'
+              : k.source === 'csv_eur' ? 'EUR' : null, k.source]),
         );
       } else if (dataset === 'audits') {
         payloadText = buildCsvExport(
@@ -1463,34 +1566,25 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         );
       } else if (dataset === 'revenue') {
         payloadText = buildCsvExport(
-          ['External Ref', 'Channel', 'Event', 'Landing URL', 'Value (GBP)', 'Origin', 'Occurred At'],
-          revRows.map((r) => [r.externalRef, r.sourceChannel, r.eventType, r.landingUrl, (r.valueCents / 100).toFixed(2), r.dataOrigin, r.occurredAt.toISOString()]),
+          ['External Ref', 'Channel', 'Event', 'Landing URL', `Value (${currency})`, 'Origin', 'Occurred At'],
+          revRows.map((r) => [r.externalRef, r.sourceChannel, r.eventType, r.landingUrl, r.valueCents / 100, r.dataOrigin, r.occurredAt.toISOString()]),
         );
       } else {
         payloadText = buildCsvExport(
-          ['Priority', 'Title', 'Category', 'Est Value (GBP/mo)', 'Effort', 'Status', 'Proposed Solution', 'Success Criteria'],
-          oppRows.map((o) => [o.priorityScore, o.title, o.category, (o.estimatedMonthlyValueCents / 100).toFixed(0), o.effortLevel, o.status, o.proposedSolution, o.successCriteria]),
+          ['Priority', 'Title', 'Category', `Est Value (${currency}/mo)`, 'Effort', 'Status', 'Proposed Solution', 'Success Criteria', 'Origin'],
+          oppRows.map((o) => [o.priorityScore, o.title, o.category, o.estimatedMonthlyValueCents / 100, o.effortLevel, o.status, o.proposedSolution, o.successCriteria, o.dataOrigin]),
         );
       }
     } else {
-      const citedCount = obsRows.filter((o) => o.cited).length;
-      const latestCrawl = crawlRows[0];
       const reportData = {
         brand: tenantRow?.whiteLabelBrand ?? null,
         projectName: project.name,
         primaryDomain: project.primaryDomain,
         market: project.market,
-        kpis: {
-          citationRatePct: obsRows.length ? Math.round((citedCount / obsRows.length) * 100) : 0,
-          citationSampleSize: obsRows.length,
-          avgReadinessScore: auditRows.length ? Math.round(auditRows.reduce((s, a) => s + a.readinessScore, 0) / auditRows.length) : 0,
-          auditedPages: auditRows.length,
-          openOpportunities: oppRows.filter((o) => o.status === 'open').length,
-          attributedRevenueCents: revRows.reduce((s, r) => s + r.valueCents, 0),
-          monthlySpendCents: project.monthlySpendCents,
-        },
-        topOpportunities: oppRows.slice(0, 10),
-        groupedIssues: ((latestCrawl?.groupedIssues as Array<{ code: string; severity: string; affectedCount: number; recommendation: string }>) ?? []).slice(0, 12),
+        ...executiveSummary(project, obsRows, auditRows, revRows, oppRows),
+        crawlOrigin: crawlRows[0]?.dataOrigin,
+        topOpportunities: oppRows.filter(o => o.status === 'open').slice(0, 10),
+        groupedIssues: ((crawlRows[0]?.groupedIssues as Array<{ code: string; severity: string; affectedCount: number; recommendation: string }>) ?? []).slice(0, 12),
       };
       if (format === 'pdf') {
         title = `${project.name} — White-Label Executive Report (PDF)`;
@@ -1544,7 +1638,10 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       brand: tenantRow?.whiteLabelBrand ?? null,
       projectName: body.prospectName?.trim() || new URL(safeUrl).hostname,
       primaryDomain: new URL(safeUrl).hostname,
-      market: 'UK',
+      market: 'Unspecified',
+      prospect: true,
+      evidenceOrigin: auditOrigin,
+      revenueEvents: 0,
       kpis: {
         citationRatePct: 0,
         citationSampleSize: 0,
